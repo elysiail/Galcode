@@ -19,9 +19,9 @@ import { live2dCoreMismatchWarning } from "../live2d-compat.mjs";
 // after the first few), so this driver goes one level lower: the page's whole
 // clock (rAF queue, performance.now, Date.now, DOM timers) is virtualized
 // in-page, and every frame is ticked explicitly from Node via CDP evaluate.
-// Frames arrive through Page.startScreencast by default; static frames reuse
-// the previous image and Page.captureScreenshot remains a compatibility
-// fallback. No begin-frame flags or virtual-time policy are required.
+// Frames arrive through Page.startScreencast when the compositor is active.
+// After a missed delivery, capture synchronously until the image changes.
+// No begin-frame flags or virtual-time policy are required.
 
 const TITLE_SELECTOR = ".Title_button, [class*=\"Title_button\"]";
 const CANVAS_SELECTOR = "#pixiCanvas, canvas";
@@ -158,6 +158,9 @@ async function startScreencastCapture(session, { width, height, quality, frameMs
     maxWidth: width,
     maxHeight: height,
     everyNthFrame: 1
+  }).catch((error) => {
+    session.off("Page.screencastFrame", onFrame);
+    throw error;
   });
   return {
     get delivered() { return state.delivered; },
@@ -172,7 +175,7 @@ async function startScreencastCapture(session, { width, height, quality, frameMs
           state.waiters.push(waiter);
         });
       }
-      return state.latest;
+      return state.delivered > before ? state.latest : null;
     },
     async stop() {
       session.off("Page.screencastFrame", onFrame);
@@ -209,8 +212,9 @@ export async function recordVtPolicy({
   const page = await browser.newPage();
   await page.setViewport({ width, height, deviceScaleFactor: 1 });
   const session = await page.createCDPSession();
-  const profile = { tickMs: 0, captureMs: 0, decodeMs: 0, writeMs: 0 };
+  const profile = { tickMs: 0, captureMs: 0, decodeMs: 0, writeMs: 0, screenshotFrames: 0 };
   let screencast = null;
+  let lastScreenshot = null;
 
   // Tick the page's clock by exactly one frame, then (optionally) capture.
   const pumpFrame = async (screenshot) => {
@@ -221,19 +225,32 @@ export async function recordVtPolicy({
       profile.tickMs += performance.now() - tickStarted;
       if (!screenshot) return null;
       const captureStarted = performance.now();
-      if (screencast) {
-        const data = await screencast.next(before);
+      try {
+        if (screencast && lastScreenshot === null) {
+          const data = await screencast.next(before);
+          if (data) return data;
+        }
+        // A static compositor can be silent for hundreds of ticks. A
+        // synchronous screenshot supplies the current frame without paying
+        // the screencast timeout on each tick, even when a render is late.
+        const shot = await session.send("Page.captureScreenshot", {
+          format: "jpeg",
+          quality: jpegQuality,
+          captureBeyondViewport: false,
+          optimizeForSpeed: true
+        });
+        const data = shot?.data ?? null;
+        // Taking a screenshot can itself emit a screencast frame on an
+        // unchanged page. Use changes in consecutive screenshots to decide
+        // when to wait for compositor events again.
+        if (screencast) {
+          lastScreenshot = lastScreenshot === null || lastScreenshot === data ? data : null;
+        }
+        profile.screenshotFrames += 1;
+        return data;
+      } finally {
         profile.captureMs += performance.now() - captureStarted;
-        if (data) return data;
       }
-      const shot = await session.send("Page.captureScreenshot", {
-        format: "jpeg",
-        quality: jpegQuality,
-        captureBeyondViewport: false,
-        optimizeForSpeed: true
-      });
-      profile.captureMs += performance.now() - captureStarted;
-      return shot?.data ?? null;
     } catch (error) {
       throw new Error(`external-clock recording failed: ${error.message}`);
     }
@@ -330,8 +347,12 @@ export async function recordVtPolicy({
     }
 
     if (process.env.GALCODE_VT_CAPTURE !== "screenshot") {
-      screencast = await startScreencastCapture(session, { width, height, quality: jpegQuality, frameMs });
-      log("external-clock: using screencast frame delivery");
+      try {
+        screencast = await startScreencastCapture(session, { width, height, quality: jpegQuality, frameMs });
+        log("external-clock: using screencast frame delivery");
+      } catch (error) {
+        log(`external-clock: screencast unavailable (${error.message}); using screenshots`);
+      }
     }
     const totalFrames = Math.max(1, Math.round(durationSec * fps));
     const encoder = startMjpegEncoder({ ffmpeg, out, fps, crf, log });
@@ -370,7 +391,7 @@ export async function recordVtPolicy({
     const wallSec = Math.max(0.001, (Date.now() - started) / 1000);
     log(`external-clock: captured ${frames}/${totalFrames} frames in ${wallSec.toFixed(2)}s wall time; virtual advances: ${finalClock?.advances ?? "?"}`);
     if (process.env.GALCODE_RECORD_PROFILE === "1") {
-      log(`external-clock profile: init=${((started - recordStarted) / 1000).toFixed(2)}s tick=${(profile.tickMs / 1000).toFixed(2)}s capture=${(profile.captureMs / 1000).toFixed(2)}s decode=${(profile.decodeMs / 1000).toFixed(2)}s ffmpeg-write=${(profile.writeMs / 1000).toFixed(2)}s`);
+      log(`external-clock profile: init=${((started - recordStarted) / 1000).toFixed(2)}s tick=${(profile.tickMs / 1000).toFixed(2)}s capture=${(profile.captureMs / 1000).toFixed(2)}s screenshots=${profile.screenshotFrames} decode=${(profile.decodeMs / 1000).toFixed(2)}s ffmpeg-write=${(profile.writeMs / 1000).toFixed(2)}s`);
     }
     if (result.partial) log(`ffmpeg exited with ${result.exitCode} but the output video exists — keeping it (partial success)`);
     return { frames, duplicatedFrames: 0, wallSec, effectiveFps: frames / wallSec, bytes: result.bytes, partial: result.partial, stoppedOnTitle, profile };

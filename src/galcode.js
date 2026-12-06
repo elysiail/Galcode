@@ -1215,7 +1215,12 @@ async function browserCommand(flags, positionals) {
   if (!integrity.ok) throw new Error(`Recorder browser not intact (${integrity.reason}); run \`galcode record\` once to install/repair it.`);
   console.log(`Probing ${integrity.executablePath} …`);
   const result = await probeBrowserCapabilities(integrity.executablePath);
-  console.log(JSON.stringify({ ok: result.ok, noSandbox: result.noSandbox ?? false, error: result.error || null }, null, 2));
+  console.log(JSON.stringify({
+    ok: result.ok,
+    noSandbox: result.noSandbox ?? false,
+    deterministicDriver: result.ok ? (result.deterministicDriver || "beginFrame") : null,
+    error: result.error || null
+  }, null, 2));
   if (!result.ok) process.exitCode = 1;
 }
 

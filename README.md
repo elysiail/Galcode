@@ -143,7 +143,7 @@ galcode cli record outputs/<作品名> --duration 60 --fps 30 --out outputs/<作
 
 模式：`--mode deterministic`（默认，`HeadlessExperimental.beginFrame` 驱动虚拟帧时钟逐帧渲染，页内 rAF / performance.now / Date.now / setTimeout 统一虚拟化到帧时钟，动作与台词节奏与墙钟渲染耗时解耦，出片始终丝滑）；`--mode realtime`（ paced CDP 截图管线，墙钟节奏，机器负载高时会掉帧，仅用于快速预览）。旧的 `--capture electron|screenshot` 已被 `--mode realtime|deterministic` 取代。超时规则：realtime 为 `max(180s, duration*2+180s)`，deterministic 为 `max(180s, duration*8+180s)`；ffmpeg 已写出文件时容忍非零退出（保留半成品）。需要 ffmpeg；浏览器完整性（二进制+资源文件清单）和能力探针（CDP `HeadlessExperimental.beginFrame`）在录制前自检，失败自动重新下载，`galcode doctor` 可查看状态。
 
-deterministic 有两条驱动链：默认 beginFrame（最省 CDP 往返）；宿主上 beginFrame 把浏览器进程搞崩（如 macOS 26 arm64 的 SIGTRAP）时自动回退到 vt-policy 驱动（页内虚拟时钟 + 逐帧 CDP tick + screencast 推送帧，不依赖任何 begin-frame 开关），回退结果会写进 `.galcode/browser/manifest.json` 让下次直接用。`galcode browser probe` 可忽略缓存现场重测浏览器能力。vt-policy 默认使用 screencast，静态画面复用上一帧，可用 `GALCODE_VT_CAPTURE=screenshot` 回退同步截图。
+deterministic 默认使用 beginFrame。如果能力探针或录制发现宿主的 beginFrame 不可用，Galcode 会尝试用同一个独立录制浏览器运行 vt-policy（页内虚拟时钟 + CDP 取帧）。可用驱动会写进 `.galcode/browser/manifest.json`，供下次录制复用。`galcode browser probe` 可忽略缓存重新检测。vt-policy 优先用 screencast 取帧，帧推送超时后用同步截图，画面恢复变化时再尝试 screencast。设置 `GALCODE_VT_CAPTURE=screenshot` 可全程使用同步截图。
 
 macOS 的 realtime/vt-policy 链默认尝试 ANGLE Metal 硬件渲染，启动失败自动回退软件渲染；可用 `GALCODE_GPU=swiftshader` 强制关闭硬件加速，或用 `GALCODE_GPU=metal` 显式指定。设置 `GALCODE_RECORD_PROFILE=1` 会在日志中输出初始化、tick、CDP 帧采集、base64 解码和 ffmpeg 写入的分阶段耗时。
 

@@ -9,7 +9,7 @@ import { killChildTree } from "../proc.mjs";
 // Browser runtime management for `galcode record` (issue-#2 lessons applied):
 // "installed" means three things, not one — a manifest of the binary AND its
 // key resource files must check out, and the binary must pass a live
-// capability probe (launch, assert CDP HeadlessExperimental.beginFrame, close).
+// capability probe (launch, verify a deterministic capture driver, close).
 // Any failure triggers the repair path: wipe and re-download once.
 
 // Pinned chrome-headless-shell build (Chrome for Testing stable). Revisions
@@ -101,20 +101,31 @@ async function defaultLaunch(executablePath, args, { noSandbox = false } = {}) {
 // that — so the probe retries sandboxless on ANY failure and reports which
 // mode survived, and the manifest remembers it for future launches.
 export async function probeBrowserCapabilities(executablePath, { launchImpl } = {}) {
-  const launch = launchImpl || defaultLaunch;
   let firstError = null;
-  for (const noSandbox of [false, true]) {
-    let browser;
-    try {
-      browser = await launch(executablePath, launchArgsForMode("deterministic", {}), { noSandbox });
-      const page = await browser.newPage();
-      const session = await page.createCDPSession();
-      await session.send("HeadlessExperimental.beginFrame", { noDisplayUpdates: true });
-      return { ok: true, noSandbox };
-    } catch (error) {
-      firstError = firstError ?? error;
-    } finally {
-      await closeBrowserTree(browser);
+  let launched = false;
+  for (const mode of ["deterministic", "realtime"]) {
+    if (mode === "realtime" && !launched) break;
+    for (const noSandbox of [false, true]) {
+      let browser;
+      try {
+        browser = await launchRecorderBrowser({ executablePath, mode, width: 64, height: 64, launchImpl, noSandbox });
+        launched = true;
+        const page = await browser.newPage();
+        const session = await page.createCDPSession();
+        if (mode === "deterministic") {
+          await session.send("HeadlessExperimental.beginFrame", { noDisplayUpdates: true });
+          return { ok: true, noSandbox };
+        }
+        // An intact browser can still lack beginFrame support. Verify that
+        // the same executable can capture without begin-frame control.
+        const { data } = await session.send("Page.captureScreenshot", { format: "jpeg" });
+        if (!data) throw new Error("Page.captureScreenshot returned no data");
+        return { ok: true, noSandbox, deterministicDriver: "vt-policy" };
+      } catch (error) {
+        firstError = firstError ?? error;
+      } finally {
+        await closeBrowserTree(browser);
+      }
     }
   }
   return { ok: false, error: String(firstError?.message || firstError), noSandbox: true };
@@ -249,8 +260,10 @@ export async function ensureRecorderBrowser({ cacheDir = recorderCacheDir(), log
       // before deciding a re-download is needed.
       const probeResult = await probe(integrity.executablePath);
       if (probeResult.ok) {
-        await writeManifest(cacheDir, { ...manifest, probeOk: true, probedAt: new Date().toISOString(), probeError: null, needsNoSandbox: Boolean(probeResult.noSandbox) });
-        return { executablePath: integrity.executablePath, buildId: manifest.buildId, repaired: false, needsNoSandbox: Boolean(probeResult.noSandbox), deterministicDriver: manifest.deterministicDriver || null };
+        const deterministicDriver = probeResult.deterministicDriver || manifest.deterministicDriver || null;
+        const needsNoSandbox = Boolean(probeResult.noSandbox);
+        await writeManifest(cacheDir, { ...manifest, probeOk: true, probedAt: new Date().toISOString(), probeError: null, needsNoSandbox, deterministicDriver });
+        return { executablePath: integrity.executablePath, buildId: manifest.buildId, repaired: false, needsNoSandbox, deterministicDriver };
       }
       log?.(`Recorder browser failed its capability probe (${probeResult.error}); repairing…`);
     } else {
@@ -261,6 +274,7 @@ export async function ensureRecorderBrowser({ cacheDir = recorderCacheDir(), log
   // Install (first use) or repair (broken install): wipe, download, probe;
   // if a fresh download still fails the probe, retry the whole thing once.
   let lastError = null;
+  const cachedDriver = manifest?.buildId === PINNED_CHROME_BUILD ? manifest.deterministicDriver : null;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     await fs.rm(cacheDir, { recursive: true, force: true });
     await fs.mkdir(cacheDir, { recursive: true });
@@ -277,12 +291,14 @@ export async function ensureRecorderBrowser({ cacheDir = recorderCacheDir(), log
       lastError = error;
       continue;
     }
-    log?.("Probing browser capabilities (CDP HeadlessExperimental.beginFrame)…");
+    log?.("Probing browser capabilities for deterministic recording…");
     const probeResult = await probe(executablePath);
-    await writeManifest(cacheDir, await snapshotInstall(cacheDir, executablePath, probeResult));
+    const deterministicDriver = probeResult.ok ? (probeResult.deterministicDriver || cachedDriver || null) : null;
+    const snapshot = await snapshotInstall(cacheDir, executablePath, probeResult);
+    await writeManifest(cacheDir, { ...snapshot, deterministicDriver });
     if (probeResult.ok) {
       log?.(`Recorder browser ready: ${executablePath}${probeResult.noSandbox ? " (no-sandbox mode)" : ""}`);
-      return { executablePath, buildId: PINNED_CHROME_BUILD, repaired: attempt > 0 || Boolean(manifest), needsNoSandbox: Boolean(probeResult.noSandbox), deterministicDriver: manifest?.deterministicDriver || null };
+      return { executablePath, buildId: PINNED_CHROME_BUILD, repaired: attempt > 0 || Boolean(manifest), needsNoSandbox: Boolean(probeResult.noSandbox), deterministicDriver };
     }
     lastError = new Error(`chrome-headless-shell failed capability probe: ${probeResult.error}`);
   }

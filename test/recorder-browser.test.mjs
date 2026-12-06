@@ -92,16 +92,23 @@ describe("ensureRecorderBrowser", () => {
   });
 
   it("repairs (re-downloads) when a key resource file goes missing", async () => {
-    const deps = { cacheDir: tmp, installImpl: stubInstall(), probeImpl: okProbe, log: () => {} };
+    const deps = {
+      cacheDir: tmp,
+      installImpl: stubInstall(),
+      probeImpl: async () => ({ ok: true, deterministicDriver: "vt-policy" }),
+      log: () => {}
+    };
     const first = await ensureRecorderBrowser(deps);
     await fs.rm(path.join(path.dirname(first.executablePath), "resources.pak"));
     let reinstalls = 0;
     const repaired = await ensureRecorderBrowser({
       ...deps,
-      installImpl: async (options) => { reinstalls += 1; return stubInstall()(options); }
+      installImpl: async (options) => { reinstalls += 1; return stubInstall()(options); },
+      probeImpl: okProbe
     });
     expect(reinstalls).toBe(1);
     expect(repaired.repaired).toBe(true);
+    expect(repaired.deterministicDriver).toBe("vt-policy");
     expect(fssync.existsSync(path.join(path.dirname(repaired.executablePath), "resources.pak"))).toBe(true);
   });
 
@@ -276,5 +283,43 @@ describe("probe sandbox self-healing", () => {
     // Fast path keeps the flag without re-probing.
     const second = await ensureRecorderBrowser({ ...deps, probeImpl: async () => { throw new Error("must not probe"); } });
     expect(second.needsNoSandbox).toBe(true);
+  });
+
+  it("reuses a browser that can capture with the external clock when beginFrame fails", async () => {
+    let installs = 0;
+    let closed = 0;
+    const methods = [];
+    const first = await ensureRecorderBrowser({
+      cacheDir: tmp,
+      installImpl: async (options) => { installs += 1; return stubInstall()(options); },
+      launchImpl: async (_exe, args) => {
+        const beginFrame = args.includes("--enable-begin-frame-control");
+        return {
+          newPage: async () => ({
+            createCDPSession: async () => ({
+              send: async (method) => {
+                methods.push(method);
+                if (beginFrame) throw new Error("beginFrame traps this host");
+                return { data: "jpeg" };
+              }
+            })
+          }),
+          close: async () => { closed += 1; }
+        };
+      }
+    });
+    expect(installs).toBe(1);
+    expect(closed).toBe(3);
+    expect(methods).toEqual([
+      "HeadlessExperimental.beginFrame", "HeadlessExperimental.beginFrame", "Page.captureScreenshot"
+    ]);
+    expect(first.deterministicDriver).toBe("vt-policy");
+
+    const second = await ensureRecorderBrowser({
+      cacheDir: tmp,
+      probeImpl: async () => { throw new Error("must not probe again"); }
+    });
+    expect(second.executablePath).toBe(first.executablePath);
+    expect(second.deterministicDriver).toBe("vt-policy");
   });
 });

@@ -163,7 +163,7 @@ export async function recordProject(projectDir, flags = {}, deps = {}) {
             : (deps.recordRealtime || recordRealtime);
         stats = await record({ browser, ...recorderArgs });
         profile(`driver-total:${driver}`, driverStarted);
-        if (vt || (noSandbox && !needsNoSandbox)) {
+        if ((vt && deterministicDriver !== driver) || (noSandbox && !needsNoSandbox)) {
           await markRecorderQuirks(flags.browserCacheDir ? path.resolve(flags.browserCacheDir) : undefined, {
             needsNoSandbox: noSandbox || undefined,
             deterministicDriver: vt ? "vt-policy" : undefined
