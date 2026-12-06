@@ -1,5 +1,45 @@
 # Changelog
 
+## [1.2.0] — 2026-12-02
+
+### 装进已有宿主（DSH-Go / 自带 profile 的应用）
+
+- 新增 `galcode setup-app`（`galcode app` 为其别名）：把 `dsh-galcode` bundle `link:` 进宿主自管的 profile（默认 `web`）并写进 `dsh.profile.bundles`，然后用 `dsh --profile <p> --dump-config` 自检 `mcp-galcode` / `preset-galcode` 是否真的组合进去。幂等，可重复运行。`setup` 仍面向 Galcode 自管的 TUI profile。
+- `setup` 里安装 `@deepseek-harness-tui/dsh-tui` 改为 best-effort：宿主（DSH-Go）没有该包时不再让整个 profile 初始化失败，`profileReadiness` 的必需项也只保留 bundle 本体。
+- `cordis.patch.yml` 改为宿主中立：删除 `agent-default-model` 覆盖，不再冲掉宿主配置的 provider/model；`dsh-tui-agent-preset-registry` 覆盖保留但注明只在桌面 profile 生效，官方 Web app 的 `agent-preset-registry` 一律不动。文件里写明了 `disabled` 不能用作条件化开关的原因（`dsh-app-boot` 用 `target[key] = value`，`disabled` 会禁用目标插件本身）。
+- `mcp-galcode` 的命令解析改成「第一个存在的候选胜出」：`$GALCODE_MCP_SERVER` → `<bundle>/bin/galcode-mcp.js` → `<bundle>/../../bin/galcode-mcp.js`（本仓库 `packages/dsh-galcode/` 的布局）→ PATH 上的 `galcode-mcp`。这样 `link:` 安装从 GUI 宿主（PATH 里没有本仓库）也能拉起 stdio 服务器；统一走 `process.execPath`，Windows 上无需 shell 即可 spawn。
+- `src/galcode.js` 不再在 import 时 `process.chdir(PROJECT_ROOT)`，改为 `main()` 里的 `ensureProjectCwd()`：宿主应用导入该模块时不会被悄悄改掉工作目录。引擎/vendor 路径改由 `resolveEngineDir()` / `resolveVendorRoot()` 锚定到 `PROJECT_ROOT`（可用 `GALCODE_ROOT` 覆盖），宿主从任何工作区调用 `galcode_*` 工具都能找到 `vendor/webgal-mygo`。`isProjectRoot()` 增加 packed install 分支（`package.json` 的 `name === "galcode"` 且声明 bin 即认可）。
+
+### 录制（白底 / 首帧）
+
+- 修复整片白底：三处根因都在标题页交互与 WebGL 上下文探测上。(1) 标题页三层全屏遮罩（`.title-enter__container`、`.title-enter-container__center-text`、`.html-body__title-enter`）带 `pointer-events: auto`，`page.mouse.click()` 全部落在遮罩上，菜单按钮只收到 hover，剧目从未开始却误报「Entered the story」——改为隐藏遮罩后在页内精确匹配「开始游戏」并派发完整事件序列。(2) `isTitleVisible` 旧实现要求元素 `children.length === 0`，而真实按钮是有子节点的 wrapper（文本节点 rect 为 0x0），导致判定恒 false 提前退出——改为按元素精确文本匹配并过滤过小 rect；标题页判定也改为逐元素匹配，避免把剧情里的「回想/LOG」按钮误判成标题页而中途中止。(3) `ensureWebGLContextReady` 的 24 秒轮询在 headless SwiftShader 下恒为 lost，等待期间 WebGAL 退回主菜单清空 `#ebg`——换成一次性 `probeWebGLContext()` + `activateDomStage()` 隐藏失效 canvas、揭示 DOM 背景层。
+- 修复每片首帧白帧：`Page.startScreencast` 最初几帧仍是改动前的合成面，`captureViaScreencast` 现在等到首个帧后再 `sleep(600)` 丢弃陈旧缓冲、循环等新帧（3 秒上限）才开始计时；`frames === 0 && latest` 时兜底写一帧，中止也能留下可播放文件。
+- `prepareWebGALPage` 增加 WebGAL 根元素探测（`#ebg` / `.App` / `#pixiCanvas` / `.html-body__title-enter`），非 WebGAL 页面直接跳过标题绕过逻辑，不再给普通页面白等 30 秒。
+- 验收：20 秒成片 600 帧逐帧统计白帧为 0；测试 145 passed / 1 skipped。
+
+### ARM 与国内网络
+
+- README 新增 aarch64 宿主说明：Chrome for Testing 的 `linux-arm64` 构建开箱可用，国内镜像指 `https://cdn.npmmirror.com/binaries/chrome-for-testing`（注意没有 `-public` 后缀），ARM Linux 需 `libnss3 libnspr4`。
+
+### 录制（软件渲染后端与像素密度）
+
+- 无 GPU 主机不再录出白屏：aarch64 + proot 上 `chrome-headless-shell` 自带的 SwiftShader 会在第一次 `drawArrays` 时杀掉 GPU 进程，`#pixiCanvas` 进入 context lost 后画成不透明白色、盖住 WebGAL 的 `#ebg` 背景层，而成片「看起来成功」。`probeWebGLCapability()` 现在真的光栅化一个 128×128 三角形并 `readPixels` 回读，探针失败时自动改用系统 Mesa（llvmpipe，`--use-angle=gl-egl` + `GALLIVM_PERF=nopt` + `--disable-gpu-compositing`），并把 `gpuBackend: "mesa"` 记进 manifest 供下次直接复用。既无可用 SwiftShader 又无 Mesa 时**明确报错停止**，而不是产出一段全白 mp4。`PROBE_VERSION = 2` 让旧 manifest 里不可信的 `probeOk: true` 原地重探一次（不重新下载 274 MB）。
+- 偶发丢上下文自动重试：llvmpipe 上录制头几帧偶尔丢 WebGL 上下文，`recordProject` 在 `!browserUrl` 且错误匹配 `/lost its WebGL context/i` 时关掉浏览器、删掉半成品、从第 0 帧重录，最多 3 次；每次尝试开头都会清空输出，因此不可能把两次录制拼在一起。
+- 修复 `--resolution` 之前从未生效：`window.__PIXI_APP__` 的赋值早于 `evaluateOnNewDocument` 注入的 trap，setter 一次都没被调用，`renderer.resolution` 恒为 1。改为修补 `PIXI.Renderer.prototype.resize`，并在 `resize` 之后显式把 `view.style.width/height` 钉回逻辑尺寸——WebGAL 的 `PIXI.Application` 没有开 `autoDensity`，只降 `resolution` 会让画面缩到左上角四分之一、其余黑边。默认 `resolution = 0.5`（四分之一像素，构图不变），`--resolution 1` 恢复原生。
+- 新增 `GALCODE_MESA_EXTRA_ARGS` 环境变量，用于向 Mesa 后端透传额外的 Chrome 参数。
+- `galcode browser probe` 尊重安装时已选定的后端（读 manifest 的 `gpuBackend`），不再在 Mesa 可用的主机上用默认 SwiftShader 误判失败。
+- 文档：README 新增「软件渲染后端」「软件渲染下的录制速度与帧均匀性」两节，记录改动理由、影响面与验证数据（120 帧 62.97s、480 帧帧间隔全 41.7ms）。
+
+### 录制（审阅修复与 Android Chrome 硬件加速）
+
+- **探针异常不再放行**：`probeWebGLCapability` 自身崩溃（tab crashed、CDP 断开）此前被 `.catch()` 吞成「跳过但通过」，会把死掉的 GPU 后端放行进录制、且永远触发不了 Mesa 回退。现在一律按 GPU 后端失败处理，走 Mesa 回退或明确报错。
+- **显式 `GALCODE_GPU` 优先于 manifest 记忆**：`gpuBackend: "mesa"` 的记忆只在未设 `GALCODE_GPU` 时生效，排查时可真正强制 SwiftShader。
+- **Mesa 回退只针对 GPU 后端失败**：下载/网络错误不再触发一遍无谓的完整重装；首装与修复流程里 GPU 探针失败立即带标记抛出，不再重下 274 MB 才换后端。
+- **`--resolution` 对 beginFrame 驱动同样生效**（此前仅 vt-policy）：`installRenderResolution` 移到 `webgal-page.mjs` 供两个 deterministic 驱动共用；MCP `galcode_render_video` 新增 `resolution` 参数。
+- **混音异常不再可能带走干片**：`mixBgm` 之外的任何意外异常也只告警、无声版照常落盘（此前 tempDir 清理会连干片一起删掉）。
+- **文档：README 新增「Android / 手机端：用本机 Chrome 的硬件 GPU 录制」**——无线调试 `adb forward` 步骤、connected 模式行为差异（vt-policy + 同步截图、默认 fps 24、不关用户 Chrome、仅 loopback）、前台/常亮要求与 x264 软编边界。
+- 测试：新增 5 个回归用例（探针崩溃按 GPU 失败处理、显式 env 优先、非 GPU 错误不重试、首装 GPU 失败不重下载、混音异常保干片），本机 21 files / 159 passed 1 skipped，CI record smoke 本机复跑 PASS。
+
 ## [1.1.0] — 2026-10-27
 
 ### DSH 与创作编排

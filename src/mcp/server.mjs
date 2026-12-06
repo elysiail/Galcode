@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { killChildTree } from "../proc.mjs";
-import { recorderBrowserStatus } from "../recorder/browser.mjs";
+import { recorderBrowserStatus, resolveRecorderBrowserUrl } from "../recorder/browser.mjs";
 import { probeCubismCoreGeneration } from "../live2d-compat.mjs";
 import { resolveLive2DFigure, summarizeDirecting } from "../live2d-directing.mjs";
 import { buildStoryTiming } from "../story-timing.mjs";
@@ -334,7 +334,7 @@ const WORKFLOW_GUARDRAILS = [
   "Operational rules — read before running any preview/record job:",
   "1. NEVER edit engine, vendor/, or src/ files. If the toolchain misbehaves, report the exact error to the user and stop. Do not patch, do not work around silently.",
   "2. Before any long recording, validate the pipeline with a short one first (galcode_render_video with duration=10~15). Only record the full story after the short one looks right.",
-  "3. Never overwrite a final.mp4 the user may not have seen: record to a new file (final-v2.mp4, …) or ask first. A cancelled record destroys the target file.",
+  "3. Use a fresh output name (final-v2.mp4, …) if the user has not asked to overwrite the previous video.",
   "4. galcode_render_video: leave mode unset (deterministic is the default and the only smooth one). Do not pass mode=realtime unless the user explicitly asks for a quick rough preview. If a deterministic run dies with 'Target closed', the recorder retries sandboxless on its own — never switch to realtime because of that error.",
   "5. Browser download/probe failures self-heal (integrity re-download, sandboxless fallback). If it still fails after that, report; never hand-tune launch flags or loop retries.",
   "6. Do not declare a platform/API 'removed' or 'unsupported' from one local failure. Check the runtime-status resource or ask the user.",
@@ -594,7 +594,7 @@ function toolDefinitions() {
     },
     {
       name: "galcode_render_video",
-      description: "Record a compiled Galcode project to an mp4 video as a tracked background job (chrome-headless-shell + ffmpeg, BGM post-mix included). Returns immediately; poll with galcode_job_status and read logs with galcode_read_log.",
+      description: "Record a compiled Galcode project to an mp4 video as a tracked background job using Chromium and ffmpeg, with BGM post-mixing. Returns immediately; poll with galcode_job_status and read logs with galcode_read_log.",
       inputSchema: {
         type: "object",
         required: ["projectDir"],
@@ -602,10 +602,12 @@ function toolDefinitions() {
           projectDir: { type: "string", description: "Compiled project directory under the project root." },
           videoOut: { type: "string", description: "Output mp4 path under the project root. Defaults to <projectDir>/final.mp4." },
           duration: { type: "number", description: "Recording duration in seconds. Defaults to the compiled story timeline." },
-          fps: { type: "number", description: "Target frames per second. Defaults to 30." },
+          fps: { type: "number", description: "Target frames per second. Defaults to 24 with a connected Chrome browser, otherwise 60." },
           width: { type: "number", description: "Video width. Defaults to 1280." },
           height: { type: "number", description: "Video height. Defaults to 720." },
-          mode: { type: "string", enum: ["realtime", "deterministic"], description: "Capture mode. deterministic (default, recommended) drives HeadlessExperimental.beginFrame on a virtual frame clock — smooth output regardless of host load. realtime paces CDP screencast frames on the wall clock and WILL stutter under load; use only for quick previews." },
+          mode: { type: "string", enum: ["realtime", "deterministic"], description: "Capture mode. deterministic (default, recommended) advances a virtual frame clock. realtime captures on the wall clock and can stutter under load." },
+          browserUrl: { type: "string", description: "Connect to a local Chrome DevTools endpoint such as http://127.0.0.1:9222 for native Android Chrome over adb. Defaults to GALCODE_RECORD_BROWSER_URL when configured." },
+          resolution: { type: "number", description: "Stage pixel density (0.25–1). Defaults to 0.5 (quarter pixels, identical layout) on the virtual-clock drivers; pass 1 for native density on hardware GPUs such as Android Chrome." },
           noBgm: { type: "boolean", description: "Skip the BGM post-mix step." }
         }
       }
@@ -943,6 +945,10 @@ export async function renderVideoTool(args) {
   const videoOut = args.videoOut
     ? resolveInsideRoot(args.videoOut)
     : path.join(projectDir, "final.mp4");
+  const browserUrl = resolveRecorderBrowserUrl(args);
+  const previousOutput = await fs.stat(videoOut).catch((error) => {
+    if (error.code !== "ENOENT") throw error;
+  });
 
   const jobId = `record-${timestampSlug()}-${randomUUID().slice(0, 8)}`;
   const logPath = path.join(JOB_DIR, `${jobId}.log`);
@@ -955,6 +961,8 @@ export async function renderVideoTool(args) {
   if (args.width) commandArgs.push("--width", String(args.width));
   if (args.height) commandArgs.push("--height", String(args.height));
   if (mode) commandArgs.push("--mode", mode);
+  if (browserUrl) commandArgs.push("--browser-url", browserUrl);
+  if (args.resolution) commandArgs.push("--resolution", String(args.resolution));
   if (args.noBgm) commandArgs.push("--no-bgm");
 
   const job = {
@@ -986,7 +994,8 @@ export async function renderVideoTool(args) {
   child.on("exit", async (code, signal) => {
     runningJobs.delete(jobId);
     await log.close().catch(() => {});
-    const produced = fssync.existsSync(videoOut) && fssync.statSync(videoOut).size > 0;
+    const output = fssync.statSync(videoOut, { throwIfNoEntry: false });
+    const produced = Boolean(output?.size && (output.ino !== previousOutput?.ino || output.mtimeMs !== previousOutput?.mtimeMs || output.size !== previousOutput?.size));
     await writeJson(jobPath, {
       ...job,
       pid: child.pid,
@@ -1269,24 +1278,106 @@ async function ensureManifest(args = {}) {
   return JSON.parse(await fs.readFile(manifestPath, "utf8"));
 }
 
+// 素材根：figure/ 下真正该被索引的目录。外部素材库（figure/mygoxmujica_archive 等）
+// 是动辄十几万文件的完整归档，其中绝大部分是动作/表情/部件碎片，索引一次要跑四分多
+// 钟、写出 120MB 以上的清单，而 App 侧只消费 background/figure/bgm/live2d 四类。
+// 所以默认只扫具名子目录。
+const DEFAULT_INDEX_SUBDIRS = ["chara", "背景", "tachie", "bgm"];
+
+// 本次索引实际会扫到的根（用于判断旧清单是否还新鲜）。没有一个具名子目录存在时
+// 退回整个素材目录，和索引命令的行为保持一致。
+function indexRootsFor(assetsDir) {
+  const roots = DEFAULT_INDEX_SUBDIRS.map((sub) => path.join(assetsDir, sub))
+    .filter((dir) => fssync.existsSync(dir));
+  return roots.length > 0 ? roots : [assetsDir];
+}
+
 async function ensureManifestPath(args = {}) {
   if (args.manifestPath) {
     const manifestPath = resolveInsideRoot(args.manifestPath);
     if (!fssync.existsSync(manifestPath)) throw new Error(`Manifest not found: ${manifestPath}`);
     return manifestPath;
   }
-  if (fssync.existsSync(DEFAULT_MANIFEST)) return DEFAULT_MANIFEST;
+  // 旧清单能不能复用，取决于它是否已经覆盖当前素材现状。以前这里是
+  // `if (existsSync(DEFAULT_MANIFEST)) return`，于是用户新放进 figure/chara 的模型
+  // 永远扫不到，App 会一直报「Live2D 数量 0」。现在要求清单不早于素材根的最新
+  // mtime 才复用，否则重新索引。
   const assetsDir = args.assetsDir ? resolveInsideRoot(args.assetsDir) : path.join(ROOT_DIR, "figure");
   if (!fssync.existsSync(assetsDir)) {
     await writeJson(DEFAULT_MANIFEST, emptyManifest());
     return DEFAULT_MANIFEST;
   }
+  const roots = indexRootsFor(assetsDir);
+  if (fssync.existsSync(DEFAULT_MANIFEST) && (await manifestCoversRoots(DEFAULT_MANIFEST, assetsDir, roots))) {
+    return DEFAULT_MANIFEST;
+  }
   await ensureDir(path.dirname(DEFAULT_MANIFEST));
-  const result = await runGalcode(["index", "--assets", assetsDir, "--out", DEFAULT_MANIFEST], { timeoutMs: 5 * 60 * 1000 });
+  const result = await runGalcode(
+    ["index", "--assets", assetsDir, "--only", DEFAULT_INDEX_SUBDIRS.join(","), "--out", DEFAULT_MANIFEST],
+    { timeoutMs: 15 * 60 * 1000 }
+  );
   if (result.code !== 0) {
     throw new Error(`Failed to index assets: ${result.stderr || result.stdout}`);
   }
   return DEFAULT_MANIFEST;
+}
+
+// 清单是否仍然反映素材现状：扫过的根与第一层裁剪范围必须和本轮一致，且
+// generatedAt 不早于这些根的最新 mtime。任一不满足就判为过期、重新索引。
+async function manifestCoversRoots(manifestPath, assetsDir, roots) {
+  let manifest;
+  try {
+    manifest = JSON.parse(await fs.readFile(manifestPath, "utf8"));
+  } catch {
+    return false;
+  }
+  const resolvedAssets = path.resolve(assetsDir);
+  const indexed = (manifest.roots || []).map((root) => path.resolve(root));
+  const indexedOnly = (manifest.only || []).slice().sort().join(",");
+  const wantedOnly = DEFAULT_INDEX_SUBDIRS.slice().sort().join(",");
+  // 整目录索引（旧写法、或 figure/ 下没有任何具名子目录）覆盖一切；否则要求
+  // 逐个根都在，且裁剪范围相同——换了范围就是另一份清单，不能拿来充数。
+  const coversAll = indexed.length === 1 && indexed[0] === resolvedAssets;
+  if (!coversAll) {
+    if (!roots.every((root) => indexed.includes(path.resolve(root)))) return false;
+  }
+  // 裁剪范围必须一致：整目录索引（only 为 null）是超集，可以复用；只要清单记录过
+  // 裁剪范围，就必须与当前想要的范围完全相同，否则那是另一份清单，拿来充数会让
+  // 被裁掉的那几类素材凭空消失。
+  if (manifest.only && indexedOnly !== wantedOnly) return false;
+  const generatedAt = Date.parse(manifest.generatedAt || "");
+  if (!Number.isFinite(generatedAt)) return false;
+  for (const root of roots) {
+    const latest = await newestMtimeMs(root, 0, 3);
+    if (latest > generatedAt + 1000) return false;
+  }
+  return true;
+}
+
+// 只看目录树的上层：往素材包里塞一个新角色会改到 chara/<角色名> 这一层，
+// 而模型内部的贴图/动作微调不该每次都触发全量重扫。depth 控制看几层。
+async function newestMtimeMs(target, depth = 0, maxDepth = 3) {
+  let newest = 0;
+  let stat;
+  try {
+    stat = await fs.stat(target);
+  } catch {
+    return newest;
+  }
+  newest = stat.mtimeMs;
+  if (depth >= maxDepth || !stat.isDirectory()) return newest;
+  let entries;
+  try {
+    entries = await fs.readdir(target, { withFileTypes: true });
+  } catch {
+    return newest;
+  }
+  for (const entry of entries) {
+    if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
+    const childNewest = await newestMtimeMs(path.join(target, entry.name), depth + 1, maxDepth);
+    if (childNewest > newest) newest = childNewest;
+  }
+  return newest;
 }
 
 async function assetSummary() {

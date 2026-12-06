@@ -111,6 +111,80 @@ galcode setup     # 只初始化/修复 dsh profile（幂等，可重复运行�
 
 `doctor` 中 Live2D runtime、ffmpeg 和录制浏览器是 WARN 级（缺了不影响核心流程），其余是必需项。
 
+## 装进已有宿主（DSH-Go / 自带 profile 的应用）
+
+`galcode setup` 面向 Galcode 自管的 TUI profile（会安装 `@deepseek-harness-tui/dsh-tui` 并自起一个 dsh 进程）。如果你已经在用别人管好的 dsh profile——典型是 **DSH-Go 手机 App**，它自己维护 `web` profile 并自带宿主——用 `setup-app` 把 Galcode 直接组合进去，不碰 TUI、不装启动器：
+
+```bash
+galcode setup-app                     # 默认装进 web profile
+galcode setup-app --profile <名字>    # 指定其它已存在的 profile
+```
+
+它只做两件事：把 `dsh-galcode` bundle `add link:` 进目标 profile 并写进 `dsh.profile.bundles`，然后跑 `dsh --profile <p> --dump-config` 自检 `mcp-galcode` / `preset-galcode` 是否真的组合进去了。幂等，可重复运行。
+
+装好之后宿主里会多出 10 个 `galcode_*` MCP 工具（`validate_story`、`compile_story`、`preview_start` / `preview_stop`、`render_video`、`job_status`、`cancel_job`、`list_outputs`、`read_output`、`read_log`），以及 `galcode` 导演人格与技能。
+
+两个和宿主共处有关的注意点：
+
+- **不改宿主的模型配置。** bundle 里没有 `agent-default-model` 覆盖，你原先选定的 provider / model 不会被冲掉。
+- **不改宿主的 preset 注册表。** bundle 只声明自己的 `preset-galcode`；`agent-preset-registry` 保持宿主自己的取值。想让 Galcode 人格成为默认，需按宿主的方式自行 opt-in。
+
+引擎路径全部以 Galcode 安装目录（`PROJECT_ROOT`，可用 `GALCODE_ROOT` 覆盖）为锚点解析，不依赖进程 cwd，所以宿主从任何工作区目录调用 `galcode_*` 工具都能正确找到 `vendor/webgal-mygo`。
+
+### 给 LLM / 编码代理的安装指路
+
+如果你要让 Claude Code、Codex、Cursor 等代理完成安装，可以把下面整段交给它。这里的 bundle 是**当前克隆仓库里的** `packages/dsh-galcode`，不是另一个 npm 包；`setup-app` 会用 `link:` 把它装进宿主已有的 profile。
+
+```text
+请在这台机器从源码安装 Galcode，并把 dsh-galcode 插件装入我已经存在的 dsh profile。
+默认使用 web profile；如果我另外给了 profile 名字，就使用我给出的名字。
+
+操作约束：
+- 先检查 node --version 和 git --version；Node 必须满足 ^22.19 或 >=24。
+- 开始下载 WebGAL 引擎或约 120MB 的 Chromium、执行 sudo、安装系统包或全局命令前，
+  先说明会修改什么、下载多少内容，并征得我的同意。
+- 不要删除或覆盖已有仓库，不要执行 git reset --hard / git clean。
+  如果 Galcode 目录已存在，先检查 remote 和工作区状态，再让我确认如何复用。
+- 不要覆盖宿主的 provider/model、agent-default-model 或 preset 注册表；
+  不要伪造安装结果，不要把 API key 打印到日志里。
+
+按这个顺序安装：
+1. 如果当前没有可复用的 Galcode 源码，执行：
+   git clone https://github.com/Huanuyn1/Galcode.git
+   cd Galcode
+
+2. 在仓库根目录安装与 pnpm-lock.yaml 一致的 Node 依赖：
+   npx --yes pnpm@12.9.1 install --frozen-lockfile
+   如果 frozen-lockfile 报错，停止并报告，不要擅自改用会重写锁文件的安装方式。
+
+3. 确认宿主至少启动过一次、目标 profile 已存在，然后装载插件：
+   node bin/galcode.js setup-app --profile web
+   这个命令会执行 dsh plugin add link:...，并通过 --dump-config 自检
+   mcp-galcode、preset-galcode 和 dsh-galcode。若 profile 不存在，停止并请我
+   先启动宿主 App，不要自行创建一个假的 profile。
+
+4. 安装 WebGAL 引擎、引擎依赖和 parser 构建：
+   node scripts/galcode-bootstrap.mjs install
+   该安装器也会在 Unix 上创建 ~/.local/bin/galcode 启动 shim；
+   可用 GALCODE_BIN_DIR 指定其他位置。
+
+5. 如果我要录制视频，先运行 ffmpeg -version。缺少 ffmpeg 时，在征得我同意后
+   按系统安装，例如：
+   Ubuntu / Debian: sudo apt-get update && sudo apt-get install -y ffmpeg
+   macOS:           brew install ffmpeg
+   Windows:         winget install Gyan.FFmpeg
+   录制浏览器会在首次录制时自动下载，可用下面的命令查看状态，不要重复下载：
+   node bin/galcode.js cli browser status
+
+6. 最后验证并如实汇报：
+   node bin/galcode.js doctor --advisory
+   告诉我实际执行的命令、源码目录、目标 profile、插件自检结果，以及剩余的
+   [MISS] / [WARN]。doctor --advisory 返回 0 不代表所有组件都已就绪。
+
+Live2D SDK runtime 和官方模型有单独版权边界，不要把它们当普通依赖从不明来源
+自动下载。缺少时只需指向 README 的“Live2D 配布与版权边界”章节，让我提供合法文件。
+```
+
 ## 旧版 CLI（galcode cli）
 
 TUI 之外，旧版命令行仍然完整保留，通过 `cli` 前缀进入（直接写 `galcode <子命令>` 也能跑，会打印一行迁移提示）：
@@ -141,11 +215,93 @@ galcode cli record outputs/<作品名> --duration 60 --fps 30 --out outputs/<作
 
 编译器会把每句台词/旁白转换为“文本演出 + 阻塞等待”，逐句停留取创作时长与文字动画所需时间的较大值；省略逐句时长时由程序按文本估算。顶层 `durationSec` 只是创作目标，实际录制以 `_timeline`、`_totalDurationSec`（内容时长 + 3 秒收尾）为准。录制不再每隔 4 秒猜测按键，新旧脚本仍兼容。
 
-模式：`--mode deterministic`（默认，`HeadlessExperimental.beginFrame` 驱动虚拟帧时钟逐帧渲染，页内 rAF / performance.now / Date.now / setTimeout 统一虚拟化到帧时钟，动作与台词节奏与墙钟渲染耗时解耦，出片始终丝滑）；`--mode realtime`（ paced CDP 截图管线，墙钟节奏，机器负载高时会掉帧，仅用于快速预览）。旧的 `--capture electron|screenshot` 已被 `--mode realtime|deterministic` 取代。超时规则：realtime 为 `max(180s, duration*2+180s)`，deterministic 为 `max(180s, duration*8+180s)`；ffmpeg 已写出文件时容忍非零退出（保留半成品）。需要 ffmpeg；浏览器完整性（二进制+资源文件清单）和能力探针（CDP `HeadlessExperimental.beginFrame`）在录制前自检，失败自动重新下载，`galcode doctor` 可查看状态。
+模式：`--mode deterministic`（默认，`HeadlessExperimental.beginFrame` 驱动虚拟帧时钟逐帧渲染，页内 rAF / performance.now / Date.now / setTimeout 统一虚拟化到帧时钟，动作与台词节奏与墙钟渲染耗时解耦，出片始终丝滑）；`--mode realtime`（ paced CDP 截图管线，墙钟节奏，机器负载高时会掉帧，仅用于快速预览）。旧的 `--capture electron|screenshot` 已被 `--mode realtime|deterministic` 取代。超时规则：realtime 为 `max(180s, duration*2+180s)`，deterministic 为 `max(180s, duration*8+180s)`；ffmpeg 已写出文件时容忍非零退出（保留半成品）。需要 ffmpeg；浏览器完整性（二进制+资源文件清单）和能力探针在录制前自检。能力探针不只是确认 CDP `HeadlessExperimental.beginFrame` 能响应，还会**真的光栅化一个三角形并用 `readPixels` 回读**——只有这样才能发现「GPU 进程已死、`beginFrame` 照样返回成功」的情况（见下文「软件渲染后端」）。完整性损坏会自动重新下载；但如果是 GPU 后端画不出图，**不会重下载**（重装同一份二进制解决不了），而是自动换后端重试，仍不行就明确报错，不会录出一段白屏视频。`galcode doctor` 可查看状态。
 
-deterministic 默认使用 beginFrame。如果能力探针或录制发现宿主的 beginFrame 不可用，Galcode 会尝试用同一个独立录制浏览器运行 vt-policy（页内虚拟时钟 + CDP 取帧）。可用驱动会写进 `.galcode/browser/manifest.json`，供下次录制复用。`galcode browser probe` 可忽略缓存重新检测。vt-policy 优先用 screencast 取帧，帧推送超时后用同步截图，画面恢复变化时再尝试 screencast。设置 `GALCODE_VT_CAPTURE=screenshot` 可全程使用同步截图。
+deterministic 有两条驱动链：默认 beginFrame（最省 CDP 往返）；宿主上 beginFrame 把浏览器进程搞崩（如 macOS 26 arm64 的 SIGTRAP）时自动回退到 vt-policy 驱动（页内虚拟时钟 + 逐帧 CDP tick + screencast 推送帧，不依赖任何 begin-frame 开关），回退结果会写进 `.galcode/browser/manifest.json` 让下次直接用。`galcode browser probe` 可忽略缓存现场重测浏览器能力。vt-policy 默认使用 screencast，静态画面复用上一帧，可用 `GALCODE_VT_CAPTURE=screenshot` 回退同步截图。
+
+### ARM 与国内网络（手机 / 树莓派等 aarch64 主机）
+
+Chrome for Testing 官方提供 `linux-arm64` 构建，Galcode 在 aarch64 上会自动选它，无需改代码（`detectBrowserPlatform()` 返回的枚举名 `linux_arm` 是 puppeteer 的历史命名，实际下载路径是 `linux-arm64`）。
+
+国内网络建议先把镜像指向 npmmirror，再首次录制（**注意镜像路径是 `binaries/chrome-for-testing`，没有 `-public` 后缀**）：
+
+```bash
+export GALCODE_CHROME_DOWNLOAD_BASE_URL=https://cdn.npmmirror.com/binaries/chrome-for-testing
+galcode cli record outputs/<作品名> --fps 30
+```
+
+ARM Linux 上 chrome-headless-shell 需要 NSS 运行库，缺了会报 `error while loading shared libraries: libnspr4.so`：
+
+```bash
+sudo apt-get install -y libnss3 libnspr4    # Debian / Ubuntu
+```
+
+装完用 `galcode browser probe` 确认能力探针通过（应输出 `{"ok": true}`）。注意：在**没有可用 GPU 的 aarch64 主机**上，不装系统 Mesa 时这一步会输出 `{"ok": false, "error": "WebGL is not usable: …"}`，原因见下一节。
+
+### 软件渲染后端（SwiftShader / Mesa llvmpipe）
+
+`chrome-headless-shell` 自带 SwiftShader（纯 CPU 光栅化），大多数机器上直接用就行。但在**aarch64 + 无 GPU** 的宿主上（手机 proot 容器、部分 ARM 开发板），SwiftShader 的 GPU 进程会在第一次真正 `drawArrays` 时被 `SIGILL` 杀掉；GPU 进程一死，WebGAL 舞台的 `#pixiCanvas` 进入 `context lost`，而**丢失上下文的 canvas 会被画成不透明白色**，正好盖住 WebGAL 的 DOM 背景层——结果是「录制跑完了、mp4 也生成了、时长也对，但画面一片白」。
+
+这种情况可以用系统自带的 Mesa（llvmpipe，同样是纯 CPU 渲染）代替 SwiftShader。Galcode 会自动处理：
+
+- 录制前的能力探针发现「能连上、但画不出东西」时，日志会打印
+  `SwiftShader cannot rasterize WebGL here; retrying with the system Mesa (llvmpipe) backend…`，
+  然后自动换 Mesa 后端重试一次；成功后把 `gpuBackend: "mesa"` 写进 `.galcode/browser/manifest.json`，**下次直接走 Mesa，不再重新踩坑**。
+- 这条回退**只在 Linux 上生效**（需要系统有 EGL 栈）；macOS / Windows 行为完全不变。
+- Mesa 是可选的系统库，不是 npm 依赖。Debian / Ubuntu 上装：
+
+  ```bash
+  sudo apt-get install -y libegl1 libgl1-mesa-dri libglx-mesa0
+  ```
+
+- 两个关键细节（都已内置，不需要手工配）：
+  - 用 `--use-angle=gl-egl` 而不是 `gl`：后者要走 GLX、需要 X server（`DISPLAY`），前者可以 surfaceless 跑，不需要 Xvfb。
+  - 必须设 `GALLIVM_PERF=nopt`：llvmpipe 的 LLVM JIT 在 aarch64 上会生成 SVE 指令（`index z1.s, #0, #1`），不支持的 CPU 直接 `SIGILL`；关掉优化 pass 退回基线 NEON 才稳。另外还需要 `--disable-gpu-compositing`，否则合成器那一步仍会丢上下文。
+
+- 显式控制后端：`GALCODE_GPU=mesa` 强制走 Mesa；`GALCODE_GPU=swiftshader|software|off` 强制关掉硬件加速路径；不设等于 `auto`（先试 SwiftShader，不行换 Mesa）。
+- 两者都不可用时，录制会**明确报错停止**，而不是产出一段看起来成功、实际全白的 mp4。
 
 macOS 的 realtime/vt-policy 链默认尝试 ANGLE Metal 硬件渲染，启动失败自动回退软件渲染；可用 `GALCODE_GPU=swiftshader` 强制关闭硬件加速，或用 `GALCODE_GPU=metal` 显式指定。设置 `GALCODE_RECORD_PROFILE=1` 会在日志中输出初始化、tick、CDP 帧采集、base64 解码和 ffmpeg 写入的分阶段耗时。
+
+### 软件渲染下的录制速度与帧均匀性
+
+纯 CPU 光栅化是填充率瓶颈：WebGAL 舞台默认 2560×1440，输出 1280×720，等于每帧光栅化 4 倍于成片的像素。三处改动都针对这个瓶颈，行为对构图**完全无影响**（舞台布局仍是 2560×1440 逻辑坐标，`#app` 照旧按 CSS 缩放）：
+
+- **像素密度**：录制时把 PIXI renderer 的 `resolution` 降到 0.5（四分之一像素），用 `--resolution` 覆盖，`--resolution 1` 恢复原生。beginFrame 与 vt-policy 两个 deterministic 驱动都会应用（realtime 模式不应用）。WebGAL 的 `PIXI.Application` 没有开 `autoDensity`，所以 `resolution` 只改后备缓冲、元素固有尺寸会跟着变小，而舞台又不是靠 CSS 拉伸的——只降 `resolution` 会让画面缩到左上角四分之一。实现改为修补 `PIXI.Renderer.prototype.resize`：每次 resize 时设好 `resolution`，并把 `view.style.width/height` 钉回逻辑尺寸（2560×1440），因此像素密度下降但构图和显示尺寸完全不变。不改 vendor 源码、不改 `config.txt`。
+- **帧均匀性**：vt-policy 在 screencast 推送超时时会短暂复用上一帧，并将次数记入 `staleFallbacks`。连续三帧超时后，Galcode 确认 screencast 已停止，等待当前帧完成合成，再用同步截图。其余帧沿用截图模式，避免并行读回导致 Mesa 丢失 WebGL 上下文。可用 `GALCODE_VT_STALE_LIMIT` 调整连续超时的阈值。
+- **写盘流水线**：主循环不再「渲染 → 截图 → 写 ffmpeg」三段串行，改为有界队列（默认 4 帧，`GALCODE_WRITE_WINDOW` 可调），让第 N 帧的 ffmpeg 写入与第 N+1 帧的渲染重叠。队列有界所以内存不涨，写入按序单链消费所以帧序不乱。
+
+慢机器上如果 stale 次数明显偏高（`GALCODE_RECORD_PROFILE=1` 时日志会打印 `stale=`），说明单帧渲染已经超过 screencast 窗口。
+
+**偶发丢上下文会自动重试**：llvmpipe 上录制的头几帧里，WebGL 上下文偶尔会被 GPU 进程丢掉（实测 8 次里 1–2 次），报 `The WebGAL stage lost its WebGL context`。这类失败不是缓慢损坏——同样的片重跑一次就好——所以 `recordProject` 会关掉旧浏览器、从第 0 帧重录，最多 3 次；每次重试都会先删掉半成品输出，绝不会把两次录制的帧拼在一起。
+
+### Android / 手机端：用本机 Chrome 的硬件 GPU 录制（--browser-url）
+
+手机 proot 容器里的 headless-shell **摸不到 Android 的 GPU 驱动**（Adreno / Mali 的 userspace driver 在 Android 系统侧），所以容器里只有 SwiftShader / llvmpipe 两条软件路径，350ms+/帧就是天花板。想让高通 / 联发科的 GPU 出工，正路是**借本机 Android Chrome 渲染、CDP 取帧**：`--browser-url` 让 Galcode 连上一个已经在跑的 Chrome，而不是自己启动 headless-shell。
+
+```bash
+# 1. 手机开开发者选项 + 无线调试（Android 11+），在 Termux 里配对本机 adb：
+adb pair localhost:<配对端口>
+adb connect localhost:<连接端口>
+# 2. 把 Android Chrome 的 DevTools socket 转发到本机 9222：
+adb forward tcp:9222 localabstract:chrome_devtools_remote
+# 3. 打开 Android Chrome（任意页面），保持它在前台、屏幕常亮。
+# 4. 在 proot 容器里录制（也可以设 GALCODE_RECORD_BROWSER_URL 省掉这个参数）：
+galcode record outputs/<作品名>/build --browser-url http://127.0.0.1:9222 --resolution 1
+```
+
+连接模式下的行为差异（都是自动的，不用手工配）：
+
+- 录制前先用 `probeRecorderRaster` **真画一个三角形并截图回读**，验证 GPU 通路和「tab 在前台」这两个前提；`galcode browser probe --browser-url http://127.0.0.1:9222` 可单独做这项检查。
+- 强制走 vt-policy 驱动 + 同步 `Page.captureScreenshot`（connected Chrome 不开 begin-frame 控制），默认 fps 降为 24。
+- 不下载、不启动 headless-shell；结束时只 `disconnect`，**不会关掉用户的 Chrome**。
+- tab 在默认（持久）BrowserContext 里创建，避开 Android Chrome 秒删 incognito 页导致的 `Target closed`。
+- 只接受 loopback 地址（127.0.0.1 / localhost / [::1]），防止把 CDP 端口暴露到局域网。
+
+两个手机端特有的注意点：
+
+- **切后台或息屏会失败**：Chrome 停止绘制后 3 秒即报错（`Chrome stopped painting…`）。录长片前把屏幕超时调长，别让系统自动锁屏。
+- **编码仍是 x264 软编**：proot 的 glibc 环境加载不了 Android 的 MediaCodec。GPU 化之后 720p24 veryfast 软编在手机 SoC 上够用，硬编留作后续优化。GPU 上建议 `--resolution 1` 恢复原生像素密度（MCP `galcode_render_video` 对应参数 `resolution` / `browserUrl`）。
 
 Live2D 运行时补丁：预览/录制启动时会幂等地给 `pixi-live2d-display-webgal` 打两个补丁——(1) `CubismModel` 不再缓存参数/部件的 TypedArray 视图（asm.js 堆增长会换掉底层 ArrayBuffer，缓存视图会静默失效、模型冻在默认姿态）；(2) `live2dcubismcore.min.js` 初始堆 16MB → 256MB（加载期不再触发堆增长）。若自行更新这两个依赖需确认补丁仍适用（`galcode doctor`/preview 日志会提示）。
 
@@ -211,7 +367,7 @@ outputs/<作品名>/
 ## 项目结构
 
 ```text
-bin/galcode.js             入口分发：TUI / setup / doctor / cli 旧命令
+bin/galcode.js             入口分发：TUI / setup / setup-app / doctor / cli 旧命令
 bin/galcode-mcp.js         MCP 服务器入口
 src/dsh-profile.mjs        dsh profile 初始化、启动、doctor
 src/galcode.js             旧版 CLI 核心

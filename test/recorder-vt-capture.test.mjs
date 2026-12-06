@@ -17,28 +17,34 @@ afterEach(() => {
 });
 
 describe("external-clock capture", () => {
-  it("takes current screenshots while screencast stalls and resumes on motion", async () => {
+  it("stops screencast before taking a screenshot on the same virtual frame", async () => {
     vi.useFakeTimers();
     vi.stubEnv("GALCODE_VT_CAPTURE", "");
-    const started = Date.now();
+    vi.stubEnv("GALCODE_VT_STALE_LIMIT", "");
+    vi.stubEnv("GALCODE_VT_NO_CAPTURE", "");
+    vi.stubEnv("GALCODE_RECORD_PROFILE", "");
     const session = new EventEmitter();
     const encode = (value) => Buffer.from(value).toString("base64");
-    const liveFrames = new Map([[1, "first"], [5, "motion 2"], [6, "motion 3"]]);
-    const stillFrames = new Map([[2, "still"], [3, "still"], [4, "motion 1"]]);
-    const screenshots = [];
+    const captureEvents = [];
     const raf = [];
     let capturing = false;
+    let recording = false;
     let frame = 0;
-    const emitFrame = (data) => session.emit("Page.screencastFrame", { data, sessionId: frame });
+    const waitForPaint = async () => { captureEvents.push(`paint ${frame}`); };
     session.send = vi.fn(async (method) => {
-      if (method === "Page.startScreencast") capturing = true;
+      if (method === "Page.startScreencast") {
+        capturing = true;
+        recording = true;
+      }
+      if (method === "Page.stopScreencast") {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        capturing = false;
+        captureEvents.push(`stop ${frame}`);
+      }
       if (method === "Page.captureScreenshot") {
-        screenshots.push(frame);
-        const data = encode(stillFrames.get(frame));
-        // A screenshot can cause Chrome to deliver the same still image
-        // through the screencast interface even without an animation tick.
-        emitFrame(data);
-        return { data };
+        if (capturing) throw new Error("screenshot raced the screencast");
+        captureEvents.push(`screenshot ${frame}`);
+        return { data: encode(`frame ${frame}`) };
       }
     });
     vi.stubGlobal("document", {
@@ -46,15 +52,19 @@ describe("external-clock capture", () => {
         ? { getBoundingClientRect: () => ({ width: 320, height: 180 }) }
         : null,
       querySelectorAll: () => [],
+      addEventListener: () => {},
+      getElementById: () => null,
       body: { innerText: "" }
     });
     vi.stubGlobal("window", {
+      __galcodeWaitForPaint: waitForPaint,
       requestAnimationFrame: (callback) => raf.push(callback),
-      __galcodeTickFrame: () => {
+      __galcodeTickFrame: async (paint) => {
         for (const callback of raf.splice(0)) callback();
-        if (!capturing) return;
+        if (!recording) return;
         frame += 1;
-        if (liveFrames.has(frame)) emitFrame(encode(liveFrames.get(frame)));
+        if (frame === 1) session.emit("Page.screencastFrame", { data: encode("frame 1"), sessionId: 1 });
+        if (paint) await waitForPaint();
       }
     });
     const page = {
@@ -77,11 +87,12 @@ describe("external-clock capture", () => {
     });
     await vi.runAllTimersAsync();
 
-    expect((await result).frames).toBe(6);
-    expect(screenshots).toEqual([2, 3, 4]);
-    expect(Date.now() - started).toBeLessThan(200); // one screencast timeout
+    expect(await result).toMatchObject({ frames: 6, staleFallbacks: 2 });
+    expect(captureEvents).toEqual([
+      "stop 4", "paint 4", "screenshot 4", "paint 5", "screenshot 5", "paint 6", "screenshot 6"
+    ]);
     expect(writeFrame.mock.calls.map(([, buffer]) => buffer.toString())).toEqual([
-      "first", "still", "still", "motion 1", "motion 2", "motion 3"
+      "frame 1", "frame 1", "frame 1", "frame 4", "frame 5", "frame 6"
     ]);
     expect(session.listenerCount("Page.screencastFrame")).toBe(0);
   });
