@@ -22,7 +22,24 @@ import { readGalcodeVersion } from "./dsh-profile.mjs";
 const isWindows = process.platform === "win32";
 const isMac = process.platform === "darwin";
 const PROJECT_ROOT = resolveProjectRoot();
-process.chdir(PROJECT_ROOT);
+
+// The legacy CLI resolves relative paths (outputs/, work/, .galcode/) against
+// the project root, so it needs the cwd anchored there.  Doing that at import
+// time used to be acceptable because bin/galcode.js was the only importer — but
+// a host application (DSH, a test runner, another package) also imports this
+// module and must NOT have its working directory silently rewritten.  Anchor it
+// when the CLI actually runs instead; engine/vendor paths never rely on the cwd
+// (see resolveEngineDir / resolveVendorRoot).
+function ensureProjectCwd() {
+  if (process.cwd() === PROJECT_ROOT) return PROJECT_ROOT;
+  try {
+    process.chdir(PROJECT_ROOT);
+  } catch {
+    // Read-only or vanished directory: relative paths still resolve because
+    // every engine path is anchored explicitly; only bare relative flags drift.
+  }
+  return PROJECT_ROOT;
+}
 
 async function extractZip(zipPath, destDir) {
   if (isWindows) {
@@ -101,7 +118,8 @@ const CHARA_PACK_DIR_KEYS = {
   "睦": "mutsumi", "祥子": "sakiko", "海玲": "umiri", "初华": "uika", "喵梦": "nyamu",
   "茉幌": "mahoro", "朋花": "houka", "萤": "hotaru", "枣": "natsume", "凪": "nagi",
   "阿拉蕾": "arale", "都子": "miyako", "律": "ritsu", "野乃花": "nonoka", "由乃": "yuno",
-  "蕾叶": "raika", "臬咲": "yomogi", "宁月": "shizuku", "千樱梨": "chieri", "心玖": "miku"
+  "蕾叶": "raika", "臬咲": "yomogi", "宁月": "shizuku", "千樱梨": "chieri", "心玖": "miku",
+  "真奈": "mana"
 };
 // 跨角色注册名的合法前缀:00_(自己)或 A01-A10/B01-B05/C01-C05/D01-D05。
 const CHARA_SHARED_NAME_PATTERN = /^(00|[ABCD]\d{2})_[^/]+\/.+/;
@@ -118,9 +136,23 @@ function charaPackInfo(filePath) {
   };
 }
 
+// 旧素材包把共享动作/表情库放在角色目录下的 `.mtn_exp/`(隐藏目录),里面还有一份
+// 与模型同名的 model.json,直接索引会多出一个假模型。这里把「以 . 开头的目录」
+// 一并视为非模型目录。
+const CHARA_NON_MODEL_DIR_PATTERN = /(^|[/\\])\.[^/\\]+([/\\]|$)/;
+
+// chara 包内只有「模型入口 JSON」才是资产:Cubism 3/4 的 `*.model3.json`、以及
+// 旧素材包大量使用的 Cubism 2 `*.model.json`。服装目录下的贴图(.png)、骨骼
+// (.moc/.moc3)、物理与动作注册表全部由入口文件引用,单独索引只是噪音。
+// 文件名既可能是 `model3.json`(裸名),也可能是 `<角色>.model3.json`(带前缀),
+const CHARA_PACK_MODEL_PATTERN = /(?:^|[/.])model3?\.json$/i;
+
 function isCharaPackModel(filePath) {
   const info = charaPackInfo(filePath);
-  return Boolean(info && info.characterDir && info.characterDir !== CHARA_SHARED_DIR && info.costumeDir);
+  if (!info || !info.characterDir || info.characterDir === CHARA_SHARED_DIR) return false;
+  if (!info.costumeDir) return false;
+  if (CHARA_NON_MODEL_DIR_PATTERN.test(String(filePath))) return false;
+  return CHARA_PACK_MODEL_PATTERN.test(String(filePath));
 }
 
 function charaPackCharacterKey(characterDir) {
@@ -137,9 +169,37 @@ function resolveProjectRoot() {
 }
 
 function isProjectRoot(dir) {
-  return fssync.existsSync(path.join(dir, "package.json")) &&
-    fssync.existsSync(path.join(dir, "bin", "galcode.js")) &&
-    fssync.existsSync(path.join(dir, "src", "galcode.js"));
+  if (!fssync.existsSync(path.join(dir, "package.json"))) return false;
+  // Source checkout: bin/galcode.js + src/galcode.js both exist.
+  if (fssync.existsSync(path.join(dir, "bin", "galcode.js")) &&
+      fssync.existsSync(path.join(dir, "src", "galcode.js"))) {
+    return true;
+  }
+  // Packed install (npm tarball drops src/ layout assumptions): accept any
+  // package.json that declares the galcode bin entry.
+  try {
+    const manifest = JSON.parse(fssync.readFileSync(path.join(dir, "package.json"), "utf8"));
+    const bin = manifest?.bin;
+    const hasGalcodeBin = typeof bin === "string" || Boolean(bin && bin.galcode);
+    if (manifest?.name === "galcode" && hasGalcodeBin) return true;
+  } catch {
+    // Unreadable / invalid package.json is not a usable project root.
+  }
+  return false;
+}
+
+// Engine (WebGAL) paths must never depend on the process working directory:
+// under a host such as DSH the agent runs commands from an arbitrary workspace,
+// and `PROJECT_ROOT` is the only stable anchor. An explicit flag always wins.
+function resolveEngineDir(webgalDirFlag, ...segments) {
+  const raw = webgalDirFlag || path.join("vendor", "webgal-mygo", "packages", "webgal");
+  const base = path.isAbsolute(raw) ? raw : path.join(PROJECT_ROOT, raw);
+  return segments.length > 0 ? path.join(base, ...segments) : base;
+}
+
+function resolveVendorRoot(rootFlag) {
+  const raw = rootFlag || "vendor";
+  return path.isAbsolute(raw) ? raw : path.join(PROJECT_ROOT, raw);
 }
 
 // ═══ AI 提示词（软编码）══════════════════════════════════════
@@ -309,6 +369,7 @@ function getDiscussPrompt()    { return promptStore?.discuss    || DEFAULT_DISCU
 function getBrainstormPrompt() { return promptStore?.brainstorm || DEFAULT_BRAINSTORM_PROMPT; }
 
 export async function main(argv) {
+  ensureProjectCwd();
   const { command, flags, positionals } = parseArgs(argv);
   await loadDotEnv(flags.env || ".env");
   await loadLocalConfig(flags);
@@ -410,12 +471,17 @@ AI environment:
 Recording:
   galcode record <projectDir> [--out final.mp4] [--duration 180] [--fps 30]
                  [--width 1280] [--height 720] [--url http://localhost:3000]
+                 [--browser-url http://127.0.0.1:9222] [--resolution 0.5]
                  [--mode realtime|deterministic] [--deterministic] [--no-bgm]
-  galcode browser status|probe
-                 Inspect the pinned recorder browser; "probe" runs a live
-                 capability check (beginFrame), ignoring the cached result.
+  galcode browser status|probe [--browser-url http://127.0.0.1:9222]
+                 Probe beginFrame in the pinned browser or test WebGL drawing
+                 and frame capture in a connected Chrome browser.
   Requires ffmpeg. Records the WebGAL preview with a pinned chrome-headless-shell
   (downloaded into .galcode/browser on first use, never at npm install time).
+  --browser-url (or GALCODE_RECORD_BROWSER_URL) uses Chrome via local DevTools.
+  This supports Android Chrome over adb on the same device (24 fps by default).
+  --resolution sets stage pixel density on the deterministic drivers (default
+  0.5 = quarter pixels, layout unchanged); use --resolution 1 on hardware GPUs.
   If no --url is provided, Galcode auto-starts the local WebGAL preview and
   records that page. --duration defaults to the compiled story timeline; add
   --record to make/yolo flows to record right after compiling. BGM from
@@ -970,7 +1036,7 @@ function formatAIResponse(text) {
 }
 
 async function setupRepos(flags) {
-  const root = path.resolve(flags.root || "vendor");
+  const root = resolveVendorRoot(flags.root);
   await ensureDir(root);
   const repos = [
     [DEFAULT_ENGINE_REPO, path.join(root, "WebGAL")],
@@ -989,7 +1055,7 @@ async function setupRepos(flags) {
 
 async function downloadAssetsCommand(flags) {
   const target = flags.target || "mygoxmujica";
-  const root = path.resolve(flags.root || "vendor");
+  const root = resolveVendorRoot(flags.root);
   const downloads = path.resolve(flags.downloads || "tools/downloads");
   await ensureDir(root);
   await ensureDir(downloads);
@@ -1061,7 +1127,7 @@ async function installLive2DRuntimeCommand(flags, positionals) {
   if (!sourceArg) {
     throw new Error("Pass --from <dir> containing live2d.min.js and live2dcubismcore.min.js.");
   }
-  const webgalDir = path.resolve(flags.webgalDir || "vendor/webgal-mygo/packages/webgal");
+  const webgalDir = resolveEngineDir(flags.webgalDir);
   const copied = await copyLive2DRuntime(path.resolve(sourceArg), webgalDir);
   await ensurePixiLive2DPatch(path.resolve(webgalDir, "..", ".."));
   console.log(`Installed Live2D runtime into ${path.join(webgalDir, "public", "lib")}`);
@@ -1074,7 +1140,15 @@ async function indexCommand(flags, positionals) {
   roots.push(...positionals);
   if (roots.length === 0) throw new Error("Pass --assets <dir> or one or more asset directories.");
 
-  const manifest = await buildAssetManifest(roots.map((root) => path.resolve(root)));
+  // --only a,b,c：只扫素材根下这几个第一层目录。figure/ 里挂着的完整归档库
+  // （十几万文件）默认不该进清单，但它们的分类又依赖相对路径里的「背景」这类
+  // 目录名，所以不能简单把子目录当根传进来——那样相对路径丢了前缀，背景图会
+  // 被归成 figure。这里保留整目录作根，只在遍历时裁剪。
+  const only = typeof flags.only === "string"
+    ? flags.only.split(",").map((name) => name.trim()).filter(Boolean)
+    : null;
+
+  const manifest = await buildAssetManifest(roots.map((root) => path.resolve(root)), { onlyTopLevel: only });
   const out = path.resolve(flags.out || "work/asset-manifest.json");
   await ensureDir(path.dirname(out));
   await writeJson(out, manifest);
@@ -1201,19 +1275,42 @@ async function recordCommand(flags, positionals) {
 // deterministic recording misbehaves (e.g. beginFrame traps).
 async function browserCommand(flags, positionals) {
   const sub = positionals[0] || "status";
-  const { recorderCacheDir, recorderBrowserStatus, checkInstallIntegrity, probeBrowserCapabilities } = await import("./recorder/browser.mjs");
+  const {
+    recorderCacheDir, recorderBrowserStatus, checkInstallIntegrity, probeBrowserCapabilities,
+    resolveRecorderBrowserUrl, connectRecorderBrowser, probeRecorderRaster
+  } = await import("./recorder/browser.mjs");
+  if (sub !== "probe" && sub !== "status") throw new Error(`Unknown browser subcommand: ${sub} (use "status" or "probe")`);
+  const browserUrl = resolveRecorderBrowserUrl(flags);
+  if (browserUrl) {
+    const browser = await connectRecorderBrowser(browserUrl);
+    try {
+      const version = await browser.version();
+      const renderer = sub === "probe" ? await probeRecorderRaster(browser) : undefined;
+      console.log(JSON.stringify({ ok: true, version, renderer }, null, 2));
+    } finally {
+      await browser.disconnect();
+    }
+    return;
+  }
   const cacheDir = flags.browserCacheDir ? path.resolve(flags.browserCacheDir) : recorderCacheDir();
   if (sub === "status") {
     const status = await recorderBrowserStatus(cacheDir);
     console.log(status.detail);
     return;
   }
-  if (sub !== "probe") throw new Error(`Unknown browser subcommand: ${sub} (use "status" or "probe")`);
   const manifestPath = path.join(cacheDir, "manifest.json");
   const manifest = fssync.existsSync(manifestPath) ? JSON.parse(await fs.readFile(manifestPath, "utf8")) : null;
   const integrity = await checkInstallIntegrity(cacheDir, manifest);
   if (!integrity.ok) throw new Error(`Recorder browser not intact (${integrity.reason}); run \`galcode record\` once to install/repair it.`);
   console.log(`Probing ${integrity.executablePath} …`);
+  // Honour the backend this install settled on. Without this, a host that
+  // records fine on Mesa still reports a failed probe here, because the probe
+  // would launch with the default SwiftShader backend.
+  const { setGpuPreference, currentGpuPreference, mesaBackendAvailable } = await import("./recorder/browser.mjs");
+  const remembered = manifest?.gpuBackend;
+  if (remembered && !process.env.GALCODE_GPU && currentGpuPreference() === "auto" && (remembered !== "mesa" || mesaBackendAvailable())) {
+    setGpuPreference(remembered);
+  }
   const result = await probeBrowserCapabilities(integrity.executablePath);
   console.log(JSON.stringify({ ok: result.ok, noSandbox: result.noSandbox ?? false, error: result.error || null }, null, 2));
   if (!result.ok) process.exitCode = 1;
@@ -1741,21 +1838,24 @@ function repairStoryCharacterAssets(story, manifest) {
   }
 }
 
-async function buildAssetManifest(roots) {
+async function buildAssetManifest(roots, options = {}) {
   const assets = [];
+  const onlyTopLevel = options.onlyTopLevel ? new Set(options.onlyTopLevel) : null;
   for (const root of roots) {
     if (!fssync.existsSync(root)) continue;
     await walk(root, async (file) => {
       const stat = await fs.stat(file);
       if (!stat.isFile()) return;
-      // chara 包(figure/chara/)只索引 model3.json:动作/表情/贴图/moc3 等支持
+      // chara 包(figure/chara/)只索引模型入口文件:动作/表情/贴图/moc3 等支持
       // 文件全部通过模型的注册表引用(含 ../../共享表情动作 相对路径),索引它们
       // 只会产生数千条噪音资产。
-      if (charaPackInfo(file) && !file.toLowerCase().endsWith(".model3.json")) return;
+      // Cubism 2 的入口是 .model.json(旧素材包大量使用),与 Cubism 3/4 的
+      // .model3.json 同属模型入口,必须一并放行,否则整批 Cubism 2 包静默消失。
+      if (charaPackInfo(file) && !isCharaPackModel(file)) return;
       let parsed = parseAsset(file, root);
       if (!parsed) parsed = await parsePossibleLive2DJson(file, root);
       if (parsed) assets.push(await enrichAsset(parsed));
-    });
+    }, new Set(), { root, onlyTopLevel });
   }
 
   assets.sort((a, b) => a.id.localeCompare(b.id));
@@ -1763,17 +1863,49 @@ async function buildAssetManifest(roots) {
     version: 1,
     generatedAt: new Date().toISOString(),
     roots,
+    // 记录本次裁剪用的第一层目录名，供 MCP 侧判断旧清单是否还反映素材现状。
+    only: onlyTopLevel ? [...onlyTopLevel] : null,
     counts: countAssets(assets),
     assets
   };
 }
 
-async function walk(dir, visit) {
+// 素材目录允许用符号链接挂载：用户在 figure/ 里放一个指向外部素材库的软链时，
+// readdir 的 Dirent 把它报成 isSymbolicLink()（isDirectory() 恒为 false），只看
+// Dirent 会把整个素材库静默跳过。这里对软链补一次 stat 跟随，并用 realpath 去重
+// 防止软链环路把同一个目录扫两遍。
+async function walk(dir, visit, seen = new Set(), options = {}) {
+  let realDir;
+  try {
+    realDir = await fs.realpath(dir);
+  } catch {
+    return;
+  }
+  if (seen.has(realDir)) return;
+  seen.add(realDir);
+
   const entries = await fs.readdir(dir, { withFileTypes: true });
+  const { root, onlyTopLevel } = options;
   for (const entry of entries) {
     if (entry.name === ".git" || entry.name === "node_modules") continue;
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) await walk(full, visit);
+    // onlyTopLevel：只扫素材根下第一层的具名目录。素材根里挂着的完整归档库
+    // （figure/mygoxmujica_archive 之类，十几万文件）默认整棵跳过，否则一次
+    // 索引要跑四分多钟、写出 120MB 以上的清单。
+    if (onlyTopLevel && root) {
+      const parent = path.dirname(path.resolve(full));
+      const isTopLevel = parent === path.resolve(root);
+      if (isTopLevel && !onlyTopLevel.has(entry.name) && !entry.name.startsWith(".")) continue;
+    }
+    let isDir = entry.isDirectory();
+    if (!isDir && entry.isSymbolicLink()) {
+      try {
+        isDir = (await fs.stat(full)).isDirectory();
+      } catch {
+        continue;
+      }
+    }
+    if (isDir) await walk(full, visit, seen, options);
     else await visit(full);
   }
 }
@@ -2402,7 +2534,7 @@ async function compileStory(story, manifest, outDir, flags) {
   // warn loudly when the installed core looks incompatible (moc3 version bytes
   // are exact; the core side is a documented heuristic — the authoritative
   // check runs in-page at record time).
-  const live2dCompat = await checkLive2DCompat(gameDir, path.join(path.resolve(flags.webgalDir || "vendor/webgal-mygo/packages/webgal"), "public", "lib"));
+  const live2dCompat = await checkLive2DCompat(gameDir, resolveEngineDir(flags.webgalDir, "public", "lib"));
   if (live2dCompat.warning) console.warn(`\n[Live2D] WARNING: ${live2dCompat.warning}\n`);
 
   await writeJson(path.join(outDir, "story.json"), story);
@@ -2657,6 +2789,7 @@ async function copyCharaLive2DForWebGAL(asset, gameDir, copied) {
   }
 
   await copyCharaSharedLibrary(info.charaRoot, gameDir, copied);
+  await copyCharaMtnExp(asset, info, gameDir, copied);
 
   const modelRelativePath = path.relative(modelRoot, asset.path).split(path.sep).join("/");
   const webgalPath = `chara/${relToCharaRoot}/${modelRelativePath}`;
@@ -2693,8 +2826,48 @@ async function copyCharaSharedLibrary(charaRoot, gameDir, copied) {
   });
 }
 
-async function writeLive2DEntryPoint(asset, targetDir, targetDirName, modelRelativePath) {
-  if (!asset.paramImport) return `live2d/${targetDirName}/${modelRelativePath}`;
+// Cubism 2.1 的 chara 包把动作/表情放在 `<角色>/.mtn_exp/` 里，model.json 用
+// `../.mtn_exp/motions/PARAM_IMPORT__37/<角色key>/angry01.mtn` 这种上一级相对路径引用。
+// 上面的 copyDir 只复制了 `<角色>/<服装>/`，所以必须把引用到的那几棵子树补到
+// `game/figure/chara/<角色>/.mtn_exp/`，让 `../.mtn_exp/...` 在产物布局里仍然解析。
+// 整棵 .mtn_exp 每角色约 15MB（含全部 11 个角色的副本），只复制模型真正引用的目录。
+async function copyCharaMtnExp(asset, info, gameDir, copied) {
+  const modelJson = await fs.readFile(asset.path, "utf8").then((text) => JSON.parse(text)).catch(() => null);
+  if (!modelJson || modelJson.FileReferences) return;
+
+  const wanted = new Set();
+  const collect = (file) => {
+    const value = String(file || "").replace(/\\/g, "/");
+    if (!value.startsWith("../")) return;
+    const rel = path.posix.normalize(value).replace(/^\.\.\//, "");
+    const parts = rel.split("/").filter(Boolean);
+    const at = parts.indexOf(".mtn_exp");
+    if (at < 0 || parts.length < at + 3) return;
+    // .mtn_exp/<motions|expressions>/<组>/<角色key>/… → 复制前四段，
+    // 即 `.mtn_exp/motions/PARAM_IMPORT__37/anon/`、`.mtn_exp/expressions/__base__/anon/`。
+    wanted.add(parts.slice(at, at + 4).join("/"));
+  };
+  for (const entries of Object.values(modelJson.motions || {})) {
+    for (const entry of Array.isArray(entries) ? entries : []) collect(entry.File || entry.file);
+  }
+  for (const entry of Array.isArray(modelJson.expressions) ? modelJson.expressions : []) {
+    collect(entry.File || entry.file);
+  }
+  if (!wanted.size) return;
+
+  const characterRoot = path.join(info.charaRoot, info.characterDir);
+  const targetCharacterRoot = path.join(gameDir, "figure", "chara", info.characterDir);
+  for (const rel of wanted) {
+    const source = path.join(characterRoot, ...rel.split("/"));
+    if (!fssync.existsSync(source)) continue;
+    const marker = `live2d:chara-mtn-exp:${path.join(targetCharacterRoot, ...rel.split("/"))}`;
+    if (copied.has(marker)) continue;
+    await copyDir(source, path.join(targetCharacterRoot, ...rel.split("/")));
+    copied.set(marker, true);
+  }
+}
+
+async function writeLive2DEntryPoint(asset, targetDir, targetDirName, modelRelativePath) {  if (!asset.paramImport) return `live2d/${targetDirName}/${modelRelativePath}`;
   const jsonlName = "galcode-model.jsonl";
   const lines = [
     JSON.stringify({
@@ -2990,7 +3163,7 @@ async function previewCommand(flags, positionals) {
 }
 
 async function startWebGALPreview(projectDir, flags) {
-  const webgalDir = path.resolve(flags.webgalDir || "vendor/webgal-mygo/packages/webgal");
+  const webgalDir = resolveEngineDir(flags.webgalDir);
   const webgalWorkspaceRoot = path.resolve(webgalDir, "..", "..");
   const publicGameDir = path.join(webgalDir, "public", "game");
   const sourceGameDir = path.join(projectDir, "game");
