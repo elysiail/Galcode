@@ -268,7 +268,7 @@ macOS 的 realtime/vt-policy 链默认尝试 ANGLE Metal 硬件渲染，启动�
 纯 CPU 光栅化是填充率瓶颈：WebGAL 舞台默认 2560×1440，输出 1280×720，等于每帧光栅化 4 倍于成片的像素。三处改动都针对这个瓶颈，行为对构图**完全无影响**（舞台布局仍是 2560×1440 逻辑坐标，`#app` 照旧按 CSS 缩放）：
 
 - **像素密度**：录制时把 PIXI renderer 的 `resolution` 降到 0.5（四分之一像素），用 `--resolution` 覆盖，`--resolution 1` 恢复原生。beginFrame 与 vt-policy 两个 deterministic 驱动都会应用（realtime 模式不应用）。WebGAL 的 `PIXI.Application` 没有开 `autoDensity`，所以 `resolution` 只改后备缓冲、元素固有尺寸会跟着变小，而舞台又不是靠 CSS 拉伸的——只降 `resolution` 会让画面缩到左上角四分之一。实现改为修补 `PIXI.Renderer.prototype.resize`：每次 resize 时设好 `resolution`，并把 `view.style.width/height` 钉回逻辑尺寸（2560×1440），因此像素密度下降但构图和显示尺寸完全不变。不改 vendor 源码、不改 `config.txt`。
-- **帧均匀性**：vt-policy 的 screencast 在 `frameMs × 4` 内没等到新帧时沿用上一张图（成片表现为卡一下），并把次数记进 `staleFallbacks`；连续 stale 超过 `GALCODE_VT_STALE_LIMIT`（默认 12）则整体切到纯截图路径。**不要**在 screencast 活跃时再调 `Page.captureScreenshot` 补枪——两条读回路径并发会直接弄丢 Mesa 上下文。
+- **帧均匀性**：vt-policy 在 screencast 推送超时时会短暂复用上一帧，并将次数记入 `staleFallbacks`。连续三帧超时后，Galcode 确认 screencast 已停止，等待当前帧完成合成，再用同步截图。其余帧沿用截图模式，避免并行读回导致 Mesa 丢失 WebGL 上下文。可用 `GALCODE_VT_STALE_LIMIT` 调整连续超时的阈值。
 - **写盘流水线**：主循环不再「渲染 → 截图 → 写 ffmpeg」三段串行，改为有界队列（默认 4 帧，`GALCODE_WRITE_WINDOW` 可调），让第 N 帧的 ffmpeg 写入与第 N+1 帧的渲染重叠。队列有界所以内存不涨，写入按序单链消费所以帧序不乱。
 
 慢机器上如果 stale 次数明显偏高（`GALCODE_RECORD_PROFILE=1` 时日志会打印 `stale=`），说明单帧渲染已经超过 screencast 窗口。

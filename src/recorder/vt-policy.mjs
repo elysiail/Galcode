@@ -25,9 +25,8 @@ import { createRecorderPage } from "./browser.mjs";
 // after the first few), so this driver goes one level lower: the page's whole
 // clock (rAF queue, performance.now, Date.now, DOM timers) is virtualized
 // in-page, and every frame is ticked explicitly from Node via CDP evaluate.
-// Frames arrive through Page.startScreencast by default; static frames reuse
-// the previous image and Page.captureScreenshot remains a compatibility
-// fallback. No begin-frame flags or virtual-time policy are required.
+// Frames arrive through Page.startScreencast by default. After repeated
+// timeouts, stop screencast and use synchronized screenshots.
 
 const TITLE_SELECTOR = ".Title_button, [class*=\"Title_button\"]";
 const CANVAS_SELECTOR = "#pixiCanvas, canvas";
@@ -264,7 +263,7 @@ async function startScreencastCapture(session, { width, height, quality, frameMs
         clearTimeout(waiter.timer);
         waiter.resolve();
       }
-      await session.send("Page.stopScreencast").catch(() => {});
+      await session.send("Page.stopScreencast");
     }
   };
 }
@@ -297,16 +296,15 @@ export async function recordVtPolicy({
   const profile = { tickMs: 0, captureMs: 0, decodeMs: 0, writeMs: 0, staleFallbacks: 0, noopMs: 0 };
   let screencast = null;
   let staleStreak = 0;
-  const staleLimit = Math.max(1, Number(process.env.GALCODE_VT_STALE_LIMIT) || 12);
+  const staleLimit = Math.max(1, Number(process.env.GALCODE_VT_STALE_LIMIT) || 3);
 
   // Turn the screencast off and continue on plain Page.captureScreenshot. The
   // two readback paths must never run at the same time: on Mesa/llvmpipe the
   // concurrent readback destroys the WebGL context after the first frame.
   const switchToScreenshotCapture = async (reason) => {
-    if (!screencast) return;
-    const cast = screencast;
+    await screencast.stop();
     screencast = null;
-    await cast.stop().catch(() => {});
+    await page.evaluate(() => window.__galcodeWaitForPaint());
     log(`external-clock: ${reason}; switched to synchronized screenshots for the rest of the take`);
   };
 
@@ -327,49 +325,37 @@ export async function recordVtPolicy({
       }
       if (!screenshot) return null;
       const captureStarted = performance.now();
-      if (screencast) {
-        let frame = await screencast.next(before);
-        // The very first frames after startScreencast can time out before the
-        // compositor has produced anything at all. Wait once more before
-        // declaring a stale repeat, otherwise the take dies on frame 1.
-        if (!frame.data) {
-          frame = await screencast.next(screencast.delivered);
+      try {
+        if (screencast) {
+          let frame = await screencast.next(before);
+          // Give initial compositor startup another window before switching.
+          if (!frame.data) frame = await screencast.next(screencast.delivered);
+          if (frame.data && !frame.stale) {
+            staleStreak = 0;
+            return frame.data;
+          }
+          if (frame.data) {
+            staleStreak += 1;
+            if (staleStreak < staleLimit) {
+              profile.staleFallbacks += 1;
+              return frame.data;
+            }
+          }
+          const reason = frame.data
+            ? `${staleStreak} consecutive frames missed the screencast window`
+            : "the screencast delivered no frame at all";
+          await switchToScreenshotCapture(reason);
         }
+        const shot = await session.send("Page.captureScreenshot", {
+          format: "jpeg",
+          quality: jpegQuality,
+          captureBeyondViewport: false,
+          optimizeForSpeed: true
+        });
+        return shot?.data ?? null;
+      } finally {
         profile.captureMs += performance.now() - captureStarted;
-        if (frame.data && !frame.stale) {
-          staleStreak = 0;
-          return { data: frame.data, stale: false };
-        }
-        if (!frame.data) {
-          // Nothing has ever been delivered. Stop the screencast first (the two
-          // readback paths must not overlap) and take a plain screenshot so the
-          // take can continue instead of dying on frame 1.
-          await switchToScreenshotCapture("the screencast delivered no frame at all");
-          const shot = await session.send("Page.captureScreenshot", {
-            format: "jpeg",
-            quality: jpegQuality,
-            captureBeyondViewport: false,
-            optimizeForSpeed: true
-          });
-          profile.captureMs += performance.now() - captureStarted;
-          return { data: shot?.data ?? null, stale: false };
-        }
-        // No new screencast frame in time. Do NOT fall back to
-        // Page.captureScreenshot here: on software rasterizers (Mesa/llvmpipe)
-        // a screenshot readback concurrent with an active screencast kills the
-        // WebGL context after the first frame. Report the repeat instead.
-        profile.staleFallbacks += 1;
-        staleStreak += 1;
-        return { data: frame.data, stale: true };
       }
-      const shot = await session.send("Page.captureScreenshot", {
-        format: "jpeg",
-        quality: jpegQuality,
-        captureBeyondViewport: false,
-        optimizeForSpeed: true
-      });
-      profile.captureMs += performance.now() - captureStarted;
-      return { data: shot?.data ?? null, stale: false };
     } catch (error) {
       throw new Error(`external-clock recording failed: ${error.message}`);
     }
@@ -554,7 +540,7 @@ export async function recordVtPolicy({
       const noCapture = process.env.GALCODE_VT_NO_CAPTURE === "1";
       while (frames < totalFrames && !shouldStop() && !stoppedOnTitle) {
         const loopStart = iterStarted;
-        const frame = await pumpFrame(!noCapture);
+        const data = await pumpFrame(!noCapture);
         const afterPump = performance.now();
         if (frames % Math.max(1, Math.round(fps)) === 0) await assertWebGLStage(page);
         const afterAssert = performance.now();
@@ -569,12 +555,9 @@ export async function recordVtPolicy({
           iterStarted = performance.now();
           continue;
         }
-        if (!frame?.data) throw new Error("external-clock: frame capture returned no data");
-        if (frame.stale && staleStreak >= staleLimit) {
-          await switchToScreenshotCapture(`${staleStreak} consecutive frames missed the screencast window`);
-        }
+        if (!data) throw new Error("external-clock: frame capture returned no data");
         const decodeStarted = performance.now();
-        const buffer = Buffer.from(frame.data, "base64");
+        const buffer = Buffer.from(data, "base64");
         profile.decodeMs += performance.now() - decodeStarted;
         pending.push(buffer);
         frames += 1;
@@ -622,7 +605,7 @@ export async function recordVtPolicy({
       abortEncoder(encoder);
       throw error;
     } finally {
-      if (screencast) await screencast.stop();
+      if (screencast) await screencast.stop().catch(() => {});
     }
     const finalClock = await readExternalClock(page).catch(() => null);
     const tickStats = await page.evaluate(() => window.__galcodeTickStats ?? null).catch(() => null);
